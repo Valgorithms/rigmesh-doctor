@@ -311,7 +311,22 @@ final class StaleLocksCheck implements DiagnosticCheckInterface
                 return null;
             }
 
-            return rtrim($gitDir, '/\\') . DIRECTORY_SEPARATOR . 'index.lock';
+            // Boundary check AFTER realpath() so relative submodule pointers (../../.git/modules/...)
+            // work while arbitrary external directories are still rejected.
+            $realGit = realpath($gitDir);
+            if ($realGit === false) {
+                return null;
+            }
+            $normReal = rtrim(str_replace('\\', '/', $realGit), '/');
+            $cmp = PHP_OS_FAMILY === 'Windows' ? strtolower($normReal) : $normReal;
+            $isAllowedGitDir = str_ends_with($cmp, '/.git')
+                || str_contains($cmp, '/.git/worktrees/')
+                || str_contains($cmp, '/.git/modules/');
+            if (!$isAllowedGitDir) {
+                return null;
+            }
+
+            return rtrim($realGit, '/\\') . DIRECTORY_SEPARATOR . 'index.lock';
         }
 
         return null;

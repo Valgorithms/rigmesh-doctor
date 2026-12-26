@@ -60,7 +60,8 @@ final class VendorMirrorsCheck implements DiagnosticCheckInterface
             $vendorPkgPath = $this->repoRoot . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'valgorithms' . DIRECTORY_SEPARATOR . $slug;
             $composerJson = $vendorPkgPath . DIRECTORY_SEPARATOR . 'composer.json';
 
-            if (!file_exists($vendorPkgPath) && !$this->fsInspector->isSymlinkOrJunction($vendorPkgPath)) {
+            // Read-only diagnose uses pure-PHP is_link() to avoid spawning ~28 PowerShell processes on Windows.
+            if (!file_exists($vendorPkgPath) && !is_link($vendorPkgPath)) {
                 $missing[] = $pkg;
                 continue;
             }
@@ -69,7 +70,7 @@ final class VendorMirrorsCheck implements DiagnosticCheckInterface
             }
         }
 
-        $staleNested = $this->findStaleNestedVendors();
+        $staleNested = $this->findStaleNestedVendors(checkReparseViaInspector: false);
 
         if ($missing === [] && $broken === [] && $staleNested === []) {
             return new CheckResult(
@@ -284,10 +285,13 @@ final class VendorMirrorsCheck implements DiagnosticCheckInterface
     /**
      * @return list<string>
      */
-    private function findStaleNestedVendors(): array
+    private function findStaleNestedVendors(bool $checkReparseViaInspector = true): array
     {
         $componentsDir = $this->repoRoot . DIRECTORY_SEPARATOR . 'components';
-        if (!is_dir($componentsDir) || $this->fsInspector->isSymlinkOrJunction($componentsDir)) {
+        $isComponentsLink = $checkReparseViaInspector
+            ? $this->fsInspector->isSymlinkOrJunction($componentsDir)
+            : is_link($componentsDir);
+        if (!is_dir($componentsDir) || $isComponentsLink) {
             return [];
         }
 
@@ -302,11 +306,17 @@ final class VendorMirrorsCheck implements DiagnosticCheckInterface
                 continue;
             }
             $compPath = $componentsDir . DIRECTORY_SEPARATOR . $entry;
-            if ($this->fsInspector->isSymlinkOrJunction($compPath) || !is_dir($compPath)) {
+            $isCompLink = $checkReparseViaInspector
+                ? $this->fsInspector->isSymlinkOrJunction($compPath)
+                : is_link($compPath);
+            if ($isCompLink || !is_dir($compPath)) {
                 continue;
             }
             $nestedVendor = $compPath . DIRECTORY_SEPARATOR . 'vendor';
-            if (file_exists($nestedVendor) || $this->fsInspector->isSymlinkOrJunction($nestedVendor)) {
+            $isNestedLink = $checkReparseViaInspector
+                ? $this->fsInspector->isSymlinkOrJunction($nestedVendor)
+                : is_link($nestedVendor);
+            if (file_exists($nestedVendor) || $isNestedLink) {
                 $found[] = $nestedVendor;
             }
         }

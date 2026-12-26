@@ -83,29 +83,35 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
 
         /** @var array<string, true> $reparseSet */
         $reparseSet = [];
+        $rootForWalk = $path;
         if ($this->osEnv === OsEnvironment::Windows) {
-            $scan = $this->scanWindowsReparsePoints($path);
-            if ($scan === null) {
+            // Check root reparse BEFORE calling realpath() so a junction root is never dereferenced.
+            $rootReparse = $this->checkWindowsReparsePoint($path);
+            if ($rootReparse !== false) {
+                return false;
+            }
+            $realRoot = realpath($path);
+            if ($realRoot === false || !is_dir($realRoot)) {
+                return false;
+            }
+            $scan = $this->scanWindowsReparsePoints($realRoot);
+            if ($scan === null || $scan['root_is_reparse']) {
                 // Fail closed: never traverse or delete if batched reparse scan failed.
                 return false;
             }
-            if ($scan['root_is_reparse']) {
-                return false;
-            }
             $reparseSet = $scan['children'];
-        }
-
-        if (!is_dir($path)) {
+            $rootForWalk = $realRoot;
+        } elseif (!is_dir($rootForWalk)) {
             return false;
         }
 
-        return $this->deleteTreeRecursive($path, $reparseSet);
+        return $this->deleteTreeRecursive($rootForWalk, '', $reparseSet);
     }
 
     /**
-     * @param array<string, true> $reparseSet
+     * @param array<string, true> $reparseSet Relative paths normalized with forward slashes (lowercased on Windows).
      */
-    private function deleteTreeRecursive(string $dir, array $reparseSet): bool
+    private function deleteTreeRecursive(string $dir, string $relativeDir, array $reparseSet): bool
     {
         $items = @scandir($dir);
         if (!is_array($items)) {
@@ -118,8 +124,9 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
             }
 
             $child = $dir . DIRECTORY_SEPARATOR . $entry;
-            $normalized = $this->normalizePath($child);
-            $isReparse = $this->isPhpLink($child) || isset($reparseSet[$normalized]);
+            $rel = $relativeDir === '' ? $entry : $relativeDir . '/' . $entry;
+            $normalizedRel = $this->normalizeRelativePath($rel);
+            $isReparse = $this->isPhpLink($child) || isset($reparseSet[$normalizedRel]);
 
             if ($isReparse) {
                 $removed = ($this->osEnv === OsEnvironment::Windows && @is_dir($child))
@@ -132,7 +139,7 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
             }
 
             if (is_dir($child)) {
-                if (!$this->deleteTreeRecursive($child, $reparseSet)) {
+                if (!$this->deleteTreeRecursive($child, $rel, $reparseSet)) {
                     return false;
                 }
             } else {
@@ -189,7 +196,8 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
     }
 
     /**
-     * Executes ONE batched PowerShell scan for a directory root and all descendant reparse points.
+     * Executes ONE batched PowerShell non-following BFS scan for a directory root and all
+     * descendant reparse points, returning paths RELATIVE to $rootPath (immune to 8.3 short names).
      *
      * @return array{root_is_reparse: bool, children: array<string, true>}|null
      */
@@ -200,11 +208,21 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
             . "\$r=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{$encoded}'));"
             . "\$ra=[IO.File]::GetAttributes(\$r);"
             . "\$rootRep=((\$ra -band [IO.FileAttributes]::ReparsePoint) -ne 0);"
-            . "\$children=@();"
+            . "\$children=New-Object System.Collections.Generic.List[string];"
             . "if(-not \$rootRep){"
-            . "\$children=@(Get-ChildItem -LiteralPath \$r -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop | ForEach-Object{\$_.FullName})"
-            . "};"
-            . "[pscustomobject]@{root_is_reparse=\$rootRep;children=\$children}|ConvertTo-Json -Compress";
+            . "\$prefix=\$r.TrimEnd('\\','/')+([IO.Path]::DirectorySeparatorChar);"
+            . "\$q=New-Object System.Collections.Generic.Queue[string];"
+            . "\$q.Enqueue(\$r);"
+            . "while(\$q.Count -gt 0){"
+            . "\$cur=\$q.Dequeue();"
+            . "foreach(\$entry in [IO.Directory]::EnumerateFileSystemEntries(\$cur)){"
+            . "\$attr=[IO.File]::GetAttributes(\$entry);"
+            . "\$isRep=((\$attr -band [IO.FileAttributes]::ReparsePoint) -ne 0);"
+            . "\$rel=if(\$entry.StartsWith(\$prefix,[StringComparison]::OrdinalIgnoreCase)){\$entry.Substring(\$prefix.Length)}else{\$entry};"
+            . "if(\$isRep){\$children.Add(\$rel.Replace('\\','/'))}"
+            . "elseif((\$attr -band [IO.FileAttributes]::Directory) -ne 0){\$q.Enqueue(\$entry)}"
+            . "}}};"
+            . "[pscustomobject]@{root_is_reparse=\$rootRep;children=\$children.ToArray()}|ConvertTo-Json -Compress";
 
         $result = $this->runner->run([
             'powershell',
@@ -236,7 +254,7 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
             if (!is_string($item) || $item === '') {
                 return null;
             }
-            $children[$this->normalizePath($item)] = true;
+            $children[$this->normalizeRelativePath($item)] = true;
         }
 
         return [
@@ -245,9 +263,9 @@ final class CrossOsFilesystemInspector implements FilesystemInspectorInterface
         ];
     }
 
-    private function normalizePath(string $path): string
+    private function normalizeRelativePath(string $path): string
     {
-        $normalized = rtrim(str_replace('/', '\\', $path), '\\');
+        $normalized = ltrim(rtrim(str_replace('\\', '/', $path), '/'), '/');
 
         return $this->osEnv === OsEnvironment::Windows ? strtolower($normalized) : $normalized;
     }

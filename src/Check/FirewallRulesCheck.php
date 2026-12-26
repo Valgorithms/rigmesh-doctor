@@ -147,8 +147,19 @@ final class FirewallRulesCheck implements DiagnosticCheckInterface
 
     public function fix(bool $dryRun = false, bool $allowElevated = false): FixResult
     {
-        $diag = $this->diagnose();
-        $suggested = $diag->suggestedCommand ?? $this->suggestedFirewallCommand(self::STANDARD_RULES);
+        // Inspect once to avoid running 6 netsh spawns on Windows.
+        $inspection = $this->inspector->inspect($this->osEnv, self::STANDARD_RULES);
+        $missingRules = [];
+        foreach ($inspection['rules'] as $rule) {
+            if ($rule['present'] === false) {
+                $missingRules[] = [
+                    'name' => $rule['name'],
+                    'protocol' => $rule['protocol'],
+                    'port' => $rule['port'],
+                ];
+            }
+        }
+        $suggested = $this->suggestedFirewallCommand($missingRules !== [] ? $missingRules : self::STANDARD_RULES);
 
         if (!$allowElevated) {
             return new FixResult(
@@ -174,18 +185,6 @@ final class FirewallRulesCheck implements DiagnosticCheckInterface
                 suggestedCommand: $suggested,
                 provenance: Provenance::Measured,
             );
-        }
-
-        $missingRules = [];
-        $inspection = $this->inspector->inspect($this->osEnv, self::STANDARD_RULES);
-        foreach ($inspection['rules'] as $rule) {
-            if ($rule['present'] === false) {
-                $missingRules[] = [
-                    'name' => $rule['name'],
-                    'protocol' => $rule['protocol'],
-                    'port' => $rule['port'],
-                ];
-            }
         }
 
         if ($missingRules === []) {
