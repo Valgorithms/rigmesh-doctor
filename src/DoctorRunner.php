@@ -263,8 +263,8 @@ final class DoctorRunner
             if ($final->verifiedFixed) {
                 $verifiedCount++;
             }
-            // Per spec #5.7: failed = attempted && !applied (distinct from verified_fixed).
-            if ($final->attempted && !$final->applied) {
+            // Per spec #5.7: failed = !dryRun && attempted && !applied (distinct from verified_fixed).
+            if (!$dryRun && $final->attempted && !$final->applied) {
                 $failedCount++;
             }
         }

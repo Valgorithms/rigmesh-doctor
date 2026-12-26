@@ -61,49 +61,75 @@ final class GitHygieneCheck implements DiagnosticCheckInterface
             );
         }
 
-        $branchRes = $this->runner->run(['git', '-C', $this->repoRoot, '--no-optional-locks', 'rev-parse', '--abbrev-ref', 'HEAD']);
-        if ($branchRes->exitCode !== 0) {
+        // Combine branch/HEAD and working-tree status into ONE git --no-optional-locks invocation.
+        $statusRes = $this->runner->run([
+            'git',
+            '-C',
+            $this->repoRoot,
+            '--no-optional-locks',
+            'status',
+            '--porcelain=v2',
+            '--branch',
+            '--ignore-submodules=dirty',
+        ]);
+        if ($statusRes->exitCode !== 0) {
             return new CheckResult(
                 id: $this->id(),
                 title: $this->title(),
                 severity: CheckSeverity::Warn,
-                summary: 'Unable to inspect git HEAD state.',
+                summary: 'Unable to inspect git working tree status.',
                 fixRiskTier: FixRiskTier::Manual,
                 fixAvailable: false,
-                details: ['skipped' => false, 'exit_code' => $branchRes->exitCode],
+                details: ['skipped' => false, 'status_exit_code' => $statusRes->exitCode],
                 provenance: Provenance::Untested,
             );
         }
 
-        $branch = trim($branchRes->stdout);
-        $detached = $branch === 'HEAD';
-
-        $statusRes = $this->runner->run(['git', '-C', $this->repoRoot, '--no-optional-locks', 'status', '--porcelain', '--ignore-submodules=dirty']);
-        $dirtyLines = [];
-        if ($statusRes->exitCode === 0 && trim($statusRes->stdout) !== '') {
+        $branch = 'HEAD';
+        $detached = true;
+        $dirtyCount = 0;
+        if (trim($statusRes->stdout) !== '') {
             $split = preg_split('/\r?\n/', trim($statusRes->stdout));
-            if (is_array($split)) {
-                $dirtyLines = array_values(array_filter(array_map('trim', $split), static fn (string $l): bool => $l !== ''));
-            }
-        }
-
-        $subRes = $this->runner->run(['git', '-C', $this->repoRoot, '--no-optional-locks', 'submodule', 'status']);
-        $uninitializedSubs = [];
-        $driftedSubs = [];
-        if ($subRes->exitCode === 0 && trim($subRes->stdout) !== '') {
-            $split = preg_split('/\r?\n/', $subRes->stdout);
             if (is_array($split)) {
                 foreach ($split as $line) {
                     if ($line === '') {
                         continue;
                     }
-                    $prefix = $line[0];
-                    $parts = preg_split('/\s+/', trim(substr($line, 1)));
-                    $name = is_array($parts) && isset($parts[1]) ? $parts[1] : 'unknown';
-                    if ($prefix === '-') {
-                        $uninitializedSubs[] = $name;
-                    } elseif ($prefix === '+' || $prefix === 'U') {
-                        $driftedSubs[] = $name;
+                    if (str_starts_with($line, '# branch.head ')) {
+                        $headVal = trim(substr($line, strlen('# branch.head ')));
+                        $branch = $headVal === '(detached)' ? 'HEAD' : $headVal;
+                        $detached = ($headVal === '(detached)' || $headVal === 'HEAD');
+                        continue;
+                    }
+                    if (!str_starts_with($line, '# ')) {
+                        $dirtyCount++;
+                    }
+                }
+            }
+        }
+
+        $uninitializedSubs = [];
+        $driftedSubs = [];
+        $submoduleError = null;
+        if (is_file($this->repoRoot . DIRECTORY_SEPARATOR . '.gitmodules')) {
+            $subRes = $this->runner->run(['git', '-C', $this->repoRoot, '--no-optional-locks', 'submodule', 'status']);
+            if ($subRes->exitCode !== 0) {
+                $submoduleError = 'Unable to inspect git submodule status.';
+            } elseif (trim($subRes->stdout) !== '') {
+                $split = preg_split('/\r?\n/', $subRes->stdout);
+                if (is_array($split)) {
+                    foreach ($split as $line) {
+                        if ($line === '') {
+                            continue;
+                        }
+                        $prefix = $line[0];
+                        $parts = preg_split('/\s+/', trim(substr($line, 1)));
+                        $name = is_array($parts) && isset($parts[1]) ? $parts[1] : 'unknown';
+                        if ($prefix === '-') {
+                            $uninitializedSubs[] = $name;
+                        } elseif ($prefix === '+' || $prefix === 'U') {
+                            $driftedSubs[] = $name;
+                        }
                     }
                 }
             }
@@ -111,13 +137,17 @@ final class GitHygieneCheck implements DiagnosticCheckInterface
 
         $issues = [];
         $suggested = null;
-        if ($dirtyLines !== []) {
-            $issues[] = count($dirtyLines) . ' uncommitted change(s)';
+        if ($dirtyCount > 0) {
+            $issues[] = "{$dirtyCount} uncommitted change(s)";
             $suggested = 'git status';
         }
         if ($detached) {
             $issues[] = 'detached HEAD';
             $suggested ??= 'git status';
+        }
+        if ($submoduleError !== null) {
+            $issues[] = 'submodule status check failed';
+            $suggested ??= 'git submodule status';
         }
         if ($uninitializedSubs !== []) {
             $issues[] = count($uninitializedSubs) . ' uninitialized submodule(s)';
@@ -132,7 +162,7 @@ final class GitHygieneCheck implements DiagnosticCheckInterface
             'skipped' => false,
             'branch' => $branch,
             'detached_head' => $detached,
-            'dirty_count' => count($dirtyLines),
+            'dirty_count' => $dirtyCount,
             'uninitialized_submodules' => $uninitializedSubs,
             'drifted_submodules' => $driftedSubs,
         ];
@@ -159,7 +189,7 @@ final class GitHygieneCheck implements DiagnosticCheckInterface
             fixAvailable: false,
             suggestedCommand: $suggested,
             details: $details,
-            provenance: Provenance::Measured,
+            provenance: $submoduleError !== null ? Provenance::Untested : Provenance::Measured,
         );
     }
 

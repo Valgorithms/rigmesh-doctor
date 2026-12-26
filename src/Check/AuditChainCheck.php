@@ -235,11 +235,22 @@ final class AuditChainCheck implements DiagnosticCheckInterface
                     $declaredHash = is_string($copy['hash'] ?? null) ? $copy['hash'] : '';
                     unset($copy['hash']);
 
-                    $expectedHash = hash('sha256', (string) json_encode($copy, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                    try {
+                        $encoded = json_encode($copy, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                    } catch (JsonException) {
+                        $errors[] = "line {$lineNo}: unable to re-encode entry for hash check";
+                        break;
+                    }
+                    $expectedHash = hash('sha256', $encoded);
                     $matched = $declaredHash !== '' && hash_equals($expectedHash, $declaredHash);
 
                     if (!$matched && $declaredHash !== '' && ($copy['schema'] ?? null) === 'rigmesh.agent_audit.v1') {
-                        $matched = $this->matchesCanonicalAgentAuditHash($copy, $declaredHash);
+                        try {
+                            $matched = $this->matchesCanonicalAgentAuditHash($copy, $declaredHash);
+                        } catch (JsonException) {
+                            $errors[] = "line {$lineNo}: unable to re-encode canonical entry for hash check";
+                            break;
+                        }
                     }
 
                     if (!$matched) {

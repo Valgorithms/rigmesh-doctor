@@ -103,7 +103,7 @@ final class CrossOsFirewallInspector implements FirewallInspectorInterface
                 $evaluated = [];
                 foreach ($rules as $rule) {
                     $needle = strtolower($rule['port'] . '/' . $rule['protocol']);
-                    $present = str_contains($out, $needle) && str_contains($out, 'allow');
+                    $present = preg_match('/^' . preg_quote($needle, '/') . '(?:\s+\(v6\))?\s+allow(?:\s+in)?\b/m', $out) === 1;
                     $evaluated[] = [...$rule, 'present' => $present];
                 }
 

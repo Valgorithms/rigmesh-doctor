@@ -170,7 +170,7 @@ final class DoctorRunnerTest extends TestCase
         self::assertSame(0, $dry->summary['applied']);
         self::assertSame(0, $dry->summary['verified_fixed']);
         self::assertSame(1, $dry->summary['skipped']);
-        self::assertSame(1, $dry->summary['failed']); // attempted && !applied
+        self::assertSame(0, $dry->summary['failed']); // dry-run is never counted as failed
 
         // Real run without allowElevated: safe fix applied & verified, elevated still skipped.
         $real = $runner->fix(null, dryRun: false, allowElevated: false);

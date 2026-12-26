@@ -24,6 +24,50 @@ final class NativeBinariesCheck implements DiagnosticCheckInterface
         'rigmesh_tun_bridge',
     ];
 
+    /**
+     * Canonical component build layout matching NativeBinaryUpdater::defaultTargets().
+     *
+     * @var array<string, array{windows: list<string>, posix: list<string>}>
+     */
+    private const array CANONICAL_RELATIVE_PATHS = [
+        'rigmesh_stream_host' => [
+            'windows' => [
+                'components/rigmesh-stream/native/stream_host/build/Release/rigmesh_stream_host.exe',
+                'components/rigmesh-stream/native/stream_host/build/rigmesh_stream_host.exe',
+            ],
+            'posix' => [
+                'components/rigmesh-stream/native/stream_host/build/rigmesh_stream_host',
+            ],
+        ],
+        'rigmesh_hid_bridge' => [
+            'windows' => [
+                'components/rigmesh-peripherals/native/hid_bridge/build/Release/rigmesh_hid_bridge.exe',
+                'components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge.exe',
+            ],
+            'posix' => [
+                'components/rigmesh-peripherals/native/hid_bridge/build/rigmesh_hid_bridge',
+            ],
+        ],
+        'rigmesh_audio_engine' => [
+            'windows' => [
+                'components/rigmesh-audio/native/audio_engine/build/Release/rigmesh_audio_engine.exe',
+                'components/rigmesh-audio/native/audio_engine/build/rigmesh_audio_engine.exe',
+            ],
+            'posix' => [
+                'components/rigmesh-audio/native/audio_engine/build/rigmesh_audio_engine',
+            ],
+        ],
+        'rigmesh_tun_bridge' => [
+            'windows' => [
+                'components/rigmesh-network/native/tun_bridge/build/Release/rigmesh_tun_bridge.exe',
+                'components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge.exe',
+            ],
+            'posix' => [
+                'components/rigmesh-network/native/tun_bridge/build/rigmesh_tun_bridge',
+            ],
+        ],
+    ];
+
     private readonly string $repoRoot;
     private readonly OsEnvironment $osEnv;
 
@@ -33,6 +77,7 @@ final class NativeBinariesCheck implements DiagnosticCheckInterface
     /**
      * @param list<string>|null $binaryIds
      * @param (callable(bool, list<string>): array{applied?: bool, actions?: list<string>, message?: string})|null $syncCallback
+     * @param array<string, list<string>|string>|null $binaryPathsOverride
      */
     public function __construct(
         string $repoRoot,
@@ -40,6 +85,7 @@ final class NativeBinariesCheck implements DiagnosticCheckInterface
         private readonly ?array $binaryIds = null,
         ?callable $syncCallback = null,
         private readonly ?string $binDirOverride = null,
+        private readonly ?array $binaryPathsOverride = null,
     ) {
         $this->repoRoot = rtrim($repoRoot, '/\\');
         $this->osEnv = $osEnv ?? HostOsDetector::detect();
@@ -64,23 +110,30 @@ final class NativeBinariesCheck implements DiagnosticCheckInterface
     public function diagnose(): CheckResult
     {
         $ids = $this->binaryIds ?? self::DEFAULT_BINARY_IDS;
-        $binDir = $this->resolveBinDir();
-        $ext = $this->osEnv === OsEnvironment::Windows ? '.exe' : '';
-
         $statuses = [];
         $missing = [];
         $notExecutable = [];
 
         foreach ($ids as $binId) {
-            $path = $binDir . DIRECTORY_SEPARATOR . $binId . $ext;
-            $versionFile = $path . '.version';
-            $present = is_file($path) && !is_link($path);
-            $executable = $present && ($this->osEnv === OsEnvironment::Windows || is_executable($path));
+            $candidates = $this->candidatePathsFor($binId);
+            $resolvedPath = null;
+            foreach ($candidates as $candidate) {
+                if (is_file($candidate) && !is_link($candidate)) {
+                    $resolvedPath = $candidate;
+                    break;
+                }
+            }
+
+            $present = $resolvedPath !== null;
+            $executable = $present && ($this->osEnv === OsEnvironment::Windows || is_executable($resolvedPath));
             $version = null;
-            if ($present && is_file($versionFile) && !is_link($versionFile)) {
-                $rawVer = @file_get_contents($versionFile);
-                if (is_string($rawVer) && trim($rawVer) !== '') {
-                    $version = substr(trim($rawVer), 0, 64);
+            if ($present) {
+                $versionFile = $resolvedPath . '.version';
+                if (is_file($versionFile) && !is_link($versionFile)) {
+                    $rawVer = @file_get_contents($versionFile);
+                    if (is_string($rawVer) && trim($rawVer) !== '') {
+                        $version = substr(trim($rawVer), 0, 64);
+                    }
                 }
             }
 
@@ -193,14 +246,34 @@ final class NativeBinariesCheck implements DiagnosticCheckInterface
         );
     }
 
-    private function resolveBinDir(): string
+    /**
+     * @return list<string>
+     */
+    private function candidatePathsFor(string $binId): array
     {
-        if ($this->binDirOverride !== null && $this->binDirOverride !== '') {
-            return rtrim($this->binDirOverride, '/\\');
+        if ($this->binaryPathsOverride !== null && array_key_exists($binId, $this->binaryPathsOverride)) {
+            $override = $this->binaryPathsOverride[$binId];
+
+            return is_array($override) ? array_values($override) : [$override];
         }
 
+        if ($this->binDirOverride !== null && $this->binDirOverride !== '') {
+            $ext = $this->osEnv === OsEnvironment::Windows ? '.exe' : '';
+
+            return [rtrim($this->binDirOverride, '/\\') . DIRECTORY_SEPARATOR . $binId . $ext];
+        }
+
+        $platformKey = $this->osEnv === OsEnvironment::Windows ? 'windows' : 'posix';
+        if (isset(self::CANONICAL_RELATIVE_PATHS[$binId][$platformKey])) {
+            return array_map(
+                fn (string $rel): string => $this->repoRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel),
+                self::CANONICAL_RELATIVE_PATHS[$binId][$platformKey],
+            );
+        }
+
+        $ext = $this->osEnv === OsEnvironment::Windows ? '.exe' : '';
         $sub = $this->osEnv === OsEnvironment::Windows ? 'windows-x64' : 'linux-x64';
 
-        return $this->repoRoot . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . $sub;
+        return [$this->repoRoot . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'native' . DIRECTORY_SEPARATOR . $sub . DIRECTORY_SEPARATOR . $binId . $ext];
     }
 }

@@ -6,6 +6,7 @@ namespace Valgorithms\Rigmesh\Doctor\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Valgorithms\Rigmesh\Doctor\Adapter\CrossOsFilesystemInspector;
+use Valgorithms\Rigmesh\Doctor\Adapter\CrossOsFirewallInspector;
 use Valgorithms\Rigmesh\Doctor\Adapter\CrossOsProcessInspector;
 use Valgorithms\Rigmesh\Doctor\Adapter\SocketPortProbe;
 use Valgorithms\Rigmesh\Env\Toolchain\CommandResult;
@@ -63,6 +64,9 @@ final class WindowsSafetyTest extends TestCase
             public function run(array $command): CommandResult
             {
                 $this->commands[] = $command;
+                if (count($this->commands) === 1) {
+                    return new CommandResult(0, "NORMAL\r\n", '');
+                }
 
                 return new CommandResult(0, '{"root_is_reparse":false,"children":[]}', '');
             }
@@ -72,12 +76,96 @@ final class WindowsSafetyTest extends TestCase
         self::assertTrue($fs->removeDirectorySafely($targetDir));
         self::assertDirectoryDoesNotExist($targetDir);
 
-        // Exactly ONE batched PowerShell scan for the whole tree.
-        self::assertCount(1, $commands);
-        $psScript = $commands[0][4];
-        self::assertStringContainsString('FromBase64String', $psScript);
-        self::assertStringNotContainsString("dir'with;\$chars", $psScript);
-        self::assertStringContainsString(base64_encode($targetDir), $psScript);
+        // 1 root reparse check BEFORE realpath() + 1 batched non-following BFS scan returning relative paths.
+        self::assertCount(2, $commands);
+        foreach ($commands as $cmd) {
+            self::assertStringContainsString('FromBase64String', $cmd[4]);
+            self::assertStringNotContainsString("dir'with;\$chars", $cmd[4]);
+        }
+        self::assertStringContainsString(base64_encode($targetDir), $commands[0][4]);
+        self::assertStringContainsString('Queue[string]', $commands[1][4]);
+        self::assertStringContainsString(base64_encode((string) realpath(dirname($targetDir)) . DIRECTORY_SEPARATOR . basename($targetDir)), $commands[1][4]);
+    }
+
+    public function testNestedWindowsJunctionUnderRelativePathNeverDeletesTarget(): void
+    {
+        $outside = $this->tmpDir . DIRECTORY_SEPARATOR . 'outside-target';
+        mkdir($outside, 0700, true);
+        $sentinel = $outside . DIRECTORY_SEPARATOR . 'precious.txt';
+        file_put_contents($sentinel, 'do-not-delete');
+
+        $root = $this->tmpDir . DIRECTORY_SEPARATOR . 'vendor-root';
+        mkdir($root . DIRECTORY_SEPARATOR . 'sub', 0700, true);
+        $junction = $root . DIRECTORY_SEPARATOR . 'sub' . DIRECTORY_SEPARATOR . 'junc';
+
+        if (PHP_OS_FAMILY === 'Windows') {
+            $proc = @proc_open(['cmd', '/c', 'mklink', '/J', $junction, $outside], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            if (is_resource($proc)) {
+                fclose($pipes[0]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $exit = proc_close($proc);
+                if ($exit === 0) {
+                    $prevCwd = getcwd();
+                    chdir($this->tmpDir);
+                    try {
+                        $fs = new CrossOsFilesystemInspector(null, OsEnvironment::Windows);
+                        self::assertTrue($fs->removeDirectorySafely('vendor-root'));
+                        self::assertDirectoryDoesNotExist($root);
+                        self::assertFileExists($sentinel);
+                        self::assertSame('do-not-delete', (string) file_get_contents($sentinel));
+
+                        return;
+                    } finally {
+                        if (is_string($prevCwd)) {
+                            chdir($prevCwd);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-OS mocked relative-path BFS verification for Linux/CI without junctions.
+        $mockRunner = new class implements CommandRunnerInterface {
+            private int $call = 0;
+
+            public function run(array $command): CommandResult
+            {
+                $this->call++;
+                if ($this->call === 1) {
+                    return new CommandResult(0, "NORMAL\r\n", '');
+                }
+
+                return new CommandResult(0, '{"root_is_reparse":false,"children":["sub/junc"]}', '');
+            }
+        };
+        mkdir($junction, 0700, true);
+        $fs = new CrossOsFilesystemInspector($mockRunner, OsEnvironment::Windows);
+        // Empty dir junction mock: rmdir removes 'sub/junc' without recursing, and $outside is untouched.
+        self::assertTrue($fs->removeDirectorySafely($root));
+        self::assertDirectoryDoesNotExist($root);
+        self::assertFileExists($sentinel);
+    }
+
+    public function testLinuxUfwPerLineParsingRejectsDenyWithUnrelatedAllow(): void
+    {
+        $ufwOut = "Status: active\n\n"
+            . "To                         Action      From\n"
+            . "--                         ------      ----\n"
+            . "22/tcp                     ALLOW       Anywhere\n"
+            . "45120/tcp                  DENY        Anywhere\n"
+            . "45120/udp (v6)             ALLOW IN    Anywhere (v6)\n";
+
+        $inspector = new CrossOsFirewallInspector($this->fixedRunner(new CommandResult(0, $ufwOut, '')));
+        $res = $inspector->inspect(OsEnvironment::LinuxNative, [
+            ['name' => 'TCP 45120', 'protocol' => 'TCP', 'port' => 45120],
+            ['name' => 'UDP 45120', 'protocol' => 'UDP', 'port' => 45120],
+            ['name' => 'UDP 45121', 'protocol' => 'UDP', 'port' => 45121],
+        ]);
+
+        self::assertFalse($res['rules'][0]['present']); // 45120/tcp DENY must NOT false-pass!
+        self::assertTrue($res['rules'][1]['present']);  // 45120/udp (v6) ALLOW IN matches!
+        self::assertFalse($res['rules'][2]['present']); // missing rule is false!
     }
 
     public function testFilesystemInspectorFailsClosedOnWindowsReparseScanError(): void
@@ -108,7 +196,7 @@ final class WindowsSafetyTest extends TestCase
         mkdir($targetDir, 0700, true);
         file_put_contents($targetDir . DIRECTORY_SEPARATOR . 'inside.txt', 'must stay');
 
-        $reparseRunner = $this->fixedRunner(new CommandResult(0, '{"root_is_reparse":true,"children":[]}', ''));
+        $reparseRunner = $this->fixedRunner(new CommandResult(0, "REPARSE\r\n", ''));
         $fs = new CrossOsFilesystemInspector($reparseRunner, OsEnvironment::Windows);
 
         self::assertFalse($fs->removeDirectorySafely($targetDir));

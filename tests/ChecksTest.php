@@ -146,14 +146,17 @@ final class ChecksTest extends TestCase
         ]));
 
         $removedDirs = [];
-        $fs = new class($removedDirs) implements FilesystemInspectorInterface {
+        $diagnoseReparseCalls = 0;
+        $fs = new class($removedDirs, $diagnoseReparseCalls) implements FilesystemInspectorInterface {
             /** @param list<string> $removedDirs */
-            public function __construct(public array &$removedDirs)
+            public function __construct(public array &$removedDirs, public int &$reparseCalls)
             {
             }
 
             public function isSymlinkOrJunction(string $path): bool
             {
+                $this->reparseCalls++;
+
                 return false;
             }
 
@@ -173,6 +176,7 @@ final class ChecksTest extends TestCase
         $check = new VendorMirrorsCheck($repo, $fs);
         $diag = $check->diagnose();
         self::assertSame(CheckSeverity::Fail, $diag->severity);
+        self::assertSame(0, $diagnoseReparseCalls); // Zero PowerShell reparse spawns during read-only diagnose!
         self::assertSame(['valgorithms/rigmesh-missing'], $diag->details['missing_mirrors']);
         self::assertSame(['components/rigmesh-foo/vendor'], $diag->details['stale_nested_vendors']);
 
@@ -185,10 +189,10 @@ final class ChecksTest extends TestCase
     public function testNativeBinariesCheckMissingAndSyncCallback(): void
     {
         $repo = $this->tmpDir . DIRECTORY_SEPARATOR . 'repo-bin';
-        $binDir = $repo . '/bin/native/windows-x64';
-        mkdir($binDir, 0700, true);
-        file_put_contents($binDir . '/rigmesh_stream_host.exe', 'bin');
-        file_put_contents($binDir . '/rigmesh_stream_host.exe.version', '1.2.3');
+        $winBinDir = $repo . '/components/rigmesh-stream/native/stream_host/build/Release';
+        mkdir($winBinDir, 0700, true);
+        file_put_contents($winBinDir . '/rigmesh_stream_host.exe', 'bin');
+        file_put_contents($winBinDir . '/rigmesh_stream_host.exe.version', '1.2.3');
 
         $syncedMissing = [];
         $check = new NativeBinariesCheck(
@@ -214,6 +218,15 @@ final class ChecksTest extends TestCase
 
         $real = $check->fix(dryRun: false);
         self::assertTrue($real->applied);
+
+        // Verify canonical POSIX layout matches NativeBinaryUpdater.
+        $posixBinDir = $repo . '/components/rigmesh-stream/native/stream_host/build';
+        $posixBin = $posixBinDir . '/rigmesh_stream_host';
+        file_put_contents($posixBin, 'elf');
+        @chmod($posixBin, 0755);
+        $posixCheck = new NativeBinariesCheck($repo, OsEnvironment::LinuxNative, ['rigmesh_stream_host']);
+        $posixDiag = $posixCheck->diagnose();
+        self::assertTrue($posixDiag->details['binaries'][0]['present']);
     }
 
     public function testPortBindingsRespectsExpectedBoundPortsAndAvoidsCollidingKeys(): void
@@ -379,6 +392,46 @@ final class ChecksTest extends TestCase
         $fix = $check->fix(dryRun: false, allowElevated: true);
         self::assertFalse($fix->applied);
         self::assertSame($badContent, (string) file_get_contents($auditFile));
+
+        // Canonical out-of-order key hash match (matches RigmeshMcpServer::verifyAuditEntries())
+        $reordered = [
+            'provenance' => $e1['provenance'],
+            'args_summary' => ['z' => 1, 'a' => 2],
+            'reason' => $e1['reason'],
+            'allowed' => $e1['allowed'],
+            'tier_active' => $e1['tier_active'],
+            'op' => $e1['op'],
+            'actor_peer_id' => $e1['actor_peer_id'],
+            'ts_unix' => $e1['ts_unix'],
+            'prev_hash' => $e1['prev_hash'],
+            'schema' => $e1['schema'],
+        ];
+        $canonicalForHash = [
+            'schema' => $e1['schema'],
+            'prev_hash' => $e1['prev_hash'],
+            'ts_unix' => $e1['ts_unix'],
+            'actor_peer_id' => $e1['actor_peer_id'],
+            'op' => $e1['op'],
+            'tier_active' => $e1['tier_active'],
+            'allowed' => $e1['allowed'],
+            'reason' => $e1['reason'],
+            'args_summary' => ['a' => 2, 'z' => 1],
+            'provenance' => $e1['provenance'],
+        ];
+        $reordered['hash'] = hash('sha256', (string) json_encode($canonicalForHash, JSON_UNESCAPED_SLASHES));
+        file_put_contents($auditFile, json_encode($reordered, JSON_UNESCAPED_SLASHES) . "\n");
+        self::assertSame(CheckSeverity::Ok, $check->diagnose()->severity);
+
+        // Symlinked audit log refused before is_file()
+        $symDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'state-audit-sym';
+        mkdir($symDir, 0700, true);
+        $symLink = $symDir . DIRECTORY_SEPARATOR . 'agent_audit.jsonl';
+        if (@symlink($auditFile, $symLink)) {
+            $symRes = (new AuditChainCheck($symDir))->diagnose();
+            self::assertSame(CheckSeverity::Fail, $symRes->severity);
+            self::assertTrue($symRes->details['symlink'] ?? false);
+            @unlink($symLink);
+        }
     }
 
     public function testGitHygieneUsesNoOptionalLocksAndSkipsNonGit(): void
@@ -402,11 +455,8 @@ final class ChecksTest extends TestCase
             public function run(array $command): CommandResult
             {
                 $this->commands[] = $command;
-                if (in_array('rev-parse', $command, true)) {
-                    return new CommandResult(0, "master\n");
-                }
                 if (in_array('status', $command, true)) {
-                    return new CommandResult(0, " M src/Foo.php\n");
+                    return new CommandResult(0, "# branch.head master\n1 .M N... 100644 100644 100644 abc def src/Foo.php\n");
                 }
 
                 return new CommandResult(0, '');
@@ -416,15 +466,52 @@ final class ChecksTest extends TestCase
         $check = new GitHygieneCheck($gitDir, $runner);
         $res = $check->diagnose();
         self::assertSame(CheckSeverity::Warn, $res->severity);
-        self::assertNotEmpty($commands);
-        foreach ($commands as $cmd) {
-            self::assertContains('--no-optional-locks', $cmd);
-        }
+        // Combined porcelain=v2 --branch call AND skipped submodule status because .gitmodules is absent!
+        self::assertCount(1, $commands);
+        self::assertContains('--no-optional-locks', $commands[0]);
+        self::assertContains('--porcelain=v2', $commands[0]);
 
         // Never executes reset/clean/checkout
         $fix = $check->fix(dryRun: false, allowElevated: true);
         self::assertFalse($fix->applied);
-        self::assertCount(3, $commands);
+        self::assertCount(1, $commands);
+
+        // Non-zero status exit -> Warn with Provenance::Untested (never silent Ok).
+        $failingRunner = new class implements CommandRunnerInterface {
+            public function run(array $command): CommandResult
+            {
+                return new CommandResult(128, '', 'fatal: dubious ownership');
+            }
+        };
+        $failRes = (new GitHygieneCheck($gitDir, $failingRunner))->diagnose();
+        self::assertSame(CheckSeverity::Warn, $failRes->severity);
+        self::assertSame(Provenance::Untested, $failRes->provenance);
+    }
+
+    public function testStaleLocksRefusesExternalGitdirPointer(): void
+    {
+        $stateDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'state-ext-git';
+        $repoDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'repo-ext-git';
+        $outsideDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'outside-sensitive';
+        mkdir($stateDir, 0700, true);
+        mkdir($repoDir, 0700, true);
+        mkdir($outsideDir, 0700, true);
+        $decoyLock = $outsideDir . DIRECTORY_SEPARATOR . 'index.lock';
+        file_put_contents($decoyLock, '4242');
+        file_put_contents($repoDir . DIRECTORY_SEPARATOR . '.git', "gitdir: {$outsideDir}\n");
+
+        $deadInspector = new class implements ProcessInspectorInterface {
+            public function isPidAlive(int $pid): ?bool
+            {
+                return false;
+            }
+        };
+
+        $check = new StaleLocksCheck($stateDir, $repoDir, $deadInspector, currentPidOverride: 100);
+        self::assertSame(CheckSeverity::Ok, $check->diagnose()->severity);
+        $fix = $check->fix(dryRun: false);
+        self::assertFalse($fix->applied);
+        self::assertFileExists($decoyLock);
     }
 
     private function makeProvider(string $name, bool $healthy): ToolchainProviderInterface
