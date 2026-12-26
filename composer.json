@@ -1,0 +1,42 @@
+{
+    "name": "valgorithms/rigmesh-doctor",
+    "description": "Self-healing diagnostic check framework, safe repair runner, and cross-OS system checks for rigmesh.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-protocol.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-env.git"
+        }
+    ],
+    "require": {
+        "php": "^8.6",
+        "valgorithms/rigmesh-env": "dev-master",
+        "valgorithms/rigmesh-protocol": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Doctor\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Doctor\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}
