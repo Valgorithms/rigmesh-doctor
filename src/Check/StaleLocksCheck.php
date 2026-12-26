@@ -311,11 +311,8 @@ final class StaleLocksCheck implements DiagnosticCheckInterface
                 return null;
             }
 
-            // Boundary check: only accept resolved .git directories or .git/(worktrees|modules)/... paths.
-            $normGit = rtrim(str_replace('\\', '/', $gitDir), '/');
-            if (preg_match('#(?:^|/)\.\.(?:/|$)#', $normGit) === 1) {
-                return null;
-            }
+            // Boundary check AFTER realpath() so relative submodule pointers (../../.git/modules/...)
+            // work while arbitrary external directories are still rejected.
             $realGit = realpath($gitDir);
             if ($realGit === false) {
                 return null;

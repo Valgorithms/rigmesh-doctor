@@ -488,17 +488,17 @@ final class ChecksTest extends TestCase
         self::assertSame(Provenance::Untested, $failRes->provenance);
     }
 
-    public function testStaleLocksRefusesExternalGitdirPointer(): void
+    public function testStaleLocksRefusesExternalGitdirAndAllowsRelativeSubmoduleGitdir(): void
     {
         $stateDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'state-ext-git';
         $repoDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'repo-ext-git';
+        $subDir = $repoDir . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'sub';
+        $moduleDir = $repoDir . DIRECTORY_SEPARATOR . '.git' . DIRECTORY_SEPARATOR . 'modules' . DIRECTORY_SEPARATOR . 'sub';
         $outsideDir = $this->tmpDir . DIRECTORY_SEPARATOR . 'outside-sensitive';
         mkdir($stateDir, 0700, true);
-        mkdir($repoDir, 0700, true);
+        mkdir($subDir, 0700, true);
+        mkdir($moduleDir, 0700, true);
         mkdir($outsideDir, 0700, true);
-        $decoyLock = $outsideDir . DIRECTORY_SEPARATOR . 'index.lock';
-        file_put_contents($decoyLock, '4242');
-        file_put_contents($repoDir . DIRECTORY_SEPARATOR . '.git', "gitdir: {$outsideDir}\n");
 
         $deadInspector = new class implements ProcessInspectorInterface {
             public function isPidAlive(int $pid): ?bool
@@ -507,10 +507,23 @@ final class ChecksTest extends TestCase
             }
         };
 
-        $check = new StaleLocksCheck($stateDir, $repoDir, $deadInspector, currentPidOverride: 100);
-        self::assertSame(CheckSeverity::Ok, $check->diagnose()->severity);
-        $fix = $check->fix(dryRun: false);
-        self::assertFalse($fix->applied);
+        // 1. Relative external gitdir (../../outside-sensitive) is REJECTED.
+        $decoyLock = $outsideDir . DIRECTORY_SEPARATOR . 'index.lock';
+        file_put_contents($decoyLock, '4242');
+        file_put_contents($subDir . DIRECTORY_SEPARATOR . '.git', "gitdir: ../../../outside-sensitive\n");
+        $extCheck = new StaleLocksCheck($stateDir, $subDir, $deadInspector, currentPidOverride: 100);
+        self::assertSame(CheckSeverity::Ok, $extCheck->diagnose()->severity);
+        self::assertFalse($extCheck->fix(dryRun: false)->applied);
+        self::assertFileExists($decoyLock);
+
+        // 2. Valid relative submodule gitdir (../../.git/modules/sub) IS resolved and cleaned.
+        $subLock = $moduleDir . DIRECTORY_SEPARATOR . 'index.lock';
+        file_put_contents($subLock, '4242');
+        file_put_contents($subDir . DIRECTORY_SEPARATOR . '.git', "gitdir: ../../.git/modules/sub\n");
+        $subCheck = new StaleLocksCheck($stateDir, $subDir, $deadInspector, currentPidOverride: 100);
+        self::assertSame(CheckSeverity::Fail, $subCheck->diagnose()->severity);
+        self::assertTrue($subCheck->fix(dryRun: false)->applied);
+        self::assertFileDoesNotExist($subLock);
         self::assertFileExists($decoyLock);
     }
 
