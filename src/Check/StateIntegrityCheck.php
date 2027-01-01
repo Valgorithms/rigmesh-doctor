@@ -245,13 +245,13 @@ final class StateIntegrityCheck implements DiagnosticCheckInterface
         if (!file_exists($path)) {
             return ['status' => 'absent', 'data' => null, 'reason' => 'File not present.'];
         }
-        if (!is_file($path) || !is_readable($path)) {
+        if (!is_file($path)) {
             return ['status' => 'invalid', 'data' => null, 'reason' => 'State file is unreadable or not a regular file.'];
         }
 
         $raw = @file_get_contents($path);
         if (!is_string($raw)) {
-            return ['status' => 'invalid', 'data' => null, 'reason' => 'Failed to read state file.'];
+            return ['status' => 'invalid', 'data' => null, 'reason' => 'State file is unreadable or not a regular file.'];
         }
 
         $decoded = json_decode($raw, true);

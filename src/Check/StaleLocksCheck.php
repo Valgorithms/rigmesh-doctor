@@ -292,7 +292,7 @@ final class StaleLocksCheck implements DiagnosticCheckInterface
             return $dotGit . DIRECTORY_SEPARATOR . 'index.lock';
         }
 
-        if (is_file($dotGit) && is_readable($dotGit)) {
+        if (is_file($dotGit)) {
             $raw = @file_get_contents($dotGit);
             if (!is_string($raw)) {
                 return null;

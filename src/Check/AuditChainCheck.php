@@ -173,7 +173,7 @@ final class AuditChainCheck implements DiagnosticCheckInterface
             ];
         }
 
-        if (!is_file($path) || !is_readable($path)) {
+        if (!is_file($path)) {
             return [
                 'ok' => true,
                 'verified' => false,
